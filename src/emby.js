@@ -247,6 +247,43 @@ function safeMediaUrl(value, env) {
   return null;
 }
 
+const MEDIA_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_MEDIA_REDIRECTS = 3;
+
+// Fetches a media URL and follows redirects manually, re-validating every hop
+// against the media host allowlist (redirect: "follow" could otherwise escape
+// to an arbitrary host from an allowed one).
+async function fetchMediaWithRedirects(url, env, fetchImpl, init = {}) {
+  let current = url instanceof URL ? url : safeMediaUrl(url, env);
+  if (!current) {
+    throw new Error("Media URL is not allowed");
+  }
+  for (let hop = 0; hop <= MAX_MEDIA_REDIRECTS; hop += 1) {
+    const response = await fetchImpl(current.toString(), {
+      ...init,
+      redirect: "manual",
+    });
+    if (!MEDIA_REDIRECT_STATUSES.has(response.status)) {
+      return { response, url: current };
+    }
+    const location = response.headers.get("location");
+    try {
+      await response.body?.cancel?.();
+    } catch {
+      // ignore
+    }
+    if (!location) {
+      return { response, url: current };
+    }
+    const next = safeMediaUrl(new URL(location, current).toString(), env);
+    if (!next) {
+      throw new Error("Media redirect target is not allowed");
+    }
+    current = next;
+  }
+  throw new Error("Too many media redirects");
+}
+
 function sourceUrlValue(value) {
   if (typeof value === "string") {
     return value;
@@ -1271,10 +1308,12 @@ async function imageResponse(id, request, env, fetchImpl, token) {
     return errorResponse(404, "Movie image not found");
   }
 
-  const upstream = await fetchImpl(imageUrl.toString(), {
-    headers: { accept: "image/avif,image/webp,image/*,*/*;q=0.8" },
-    redirect: "follow",
-  });
+  const { response: upstream, url: finalImageUrl } = await fetchMediaWithRedirects(
+    imageUrl,
+    env,
+    fetchImpl,
+    { headers: { accept: "image/avif,image/webp,image/*,*/*;q=0.8" } },
+  );
   if (!upstream.ok) {
     return errorResponse(404, "Movie image not found");
   }
@@ -1287,7 +1326,7 @@ async function imageResponse(id, request, env, fetchImpl, token) {
   headers.set(
     "content-type",
     imageContentType(
-      imageUrl,
+      finalImageUrl,
       upstream.headers.get("content-type"),
       decoded.contentType,
     ),
@@ -1315,14 +1354,18 @@ async function subtitleResponse(id, index, request, env, fetchImpl, token) {
 
     const target = new URL("/api/subtitle/file", upstreamOrigin(env));
     target.searchParams.set("url", subtitle.url);
-    const upstream = await fetchImpl(target.toString(), {
-      method: request.method,
-      headers: {
-        accept: "text/vtt,application/x-subrip,text/plain,*/*;q=0.8",
-        "user-agent": "Mozilla/5.0",
+    const { response: upstream } = await fetchMediaWithRedirects(
+      target,
+      env,
+      fetchImpl,
+      {
+        method: request.method,
+        headers: {
+          accept: "text/vtt,application/x-subrip,text/plain,*/*;q=0.8",
+          "user-agent": "Mozilla/5.0",
+        },
       },
-      redirect: "follow",
-    });
+    );
     if (!upstream.ok) {
       return errorResponse(404, "Movie subtitle not found");
     }
@@ -1397,11 +1440,12 @@ async function streamResponse(id, request, env, fetchImpl, token) {
           continue;
         }
         triedSources.add(sourceUrl.toString());
-        const upstream = await fetchImpl(sourceUrl.toString(), {
-          method: request.method,
-          headers: requestHeaders,
-          redirect: "follow",
-        });
+        const { response: upstream } = await fetchMediaWithRedirects(
+          sourceUrl,
+          env,
+          fetchImpl,
+          { method: request.method, headers: requestHeaders },
+        );
         if (
           !upstream.ok &&
           (upstream.status === 403 ||
@@ -1800,11 +1844,17 @@ export async function handleEmby(request, env = {}, fetchImpl = fetch) {
     if (range) {
       headers.set("range", range);
     }
-    const upstream = await fetchImpl(mediaUrl.toString(), {
-      method: request.method,
-      headers,
-      redirect: "follow",
-    });
+    let upstream;
+    try {
+      ({ response: upstream } = await fetchMediaWithRedirects(
+        mediaUrl,
+        env,
+        fetchImpl,
+        { method: request.method, headers },
+      ));
+    } catch (error) {
+      return errorResponse(403, error instanceof Error ? error.message : "Media URL is not allowed");
+    }
     const responseHeaders = new Headers();
     for (const name of ["accept-ranges", "content-length", "content-range", "content-type"]) {
       const value = upstream.headers.get(name);

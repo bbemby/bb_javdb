@@ -1159,3 +1159,75 @@ test("streams relative URLs from alternate resolver response fields", async () =
   ]);
   assert.deepEqual(new Uint8Array(await response.arrayBuffer()), videoBytes);
 });
+
+test("blocks protocol-relative paths that escape the upstream origin", async () => {
+  const target = resolveUpstreamTarget(
+    "https://clone.example//evil.example.com/steal",
+    {},
+  );
+  assert.equal(target.kind, "blocked");
+
+  const response = await handleProxy(
+    new Request("https://clone.example//evil.example.com/steal"),
+    {},
+    {},
+    () => {
+      throw new Error("fetch must not be called");
+    },
+  );
+  assert.equal(response.status, 403);
+});
+
+test("re-validates media redirects against the allowlist", async () => {
+  const calls = [];
+  const response = await handleProxy(
+    new Request(
+      "https://clone.example/emby-media/stream?url=https%3A%2F%2Ftp.spfcas.com%2Fstart.mp4",
+    ),
+    {},
+    {},
+    async (url) => {
+      const target = String(url);
+      calls.push(target);
+      if (target.startsWith("https://tp.spfcas.com/")) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://evil.example.com/steal" },
+        });
+      }
+      return new Response("should not be fetched", { status: 200 });
+    },
+  );
+  assert.equal(response.status, 403);
+  assert.deepEqual(calls, ["https://tp.spfcas.com/start.mp4"]);
+});
+
+test("follows media redirects that stay inside the allowlist", async () => {
+  const calls = [];
+  const response = await handleProxy(
+    new Request(
+      "https://clone.example/emby-media/stream?url=https%3A%2F%2Ftp.spfcas.com%2Fstart.mp4",
+    ),
+    {},
+    {},
+    async (url) => {
+      const target = String(url);
+      calls.push(target);
+      if (target === "https://tp.spfcas.com/start.mp4") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://h1.gzankun.com/next.mp4" },
+        });
+      }
+      return new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { "content-type": "video/mp4" },
+      });
+    },
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(calls, [
+    "https://tp.spfcas.com/start.mp4",
+    "https://h1.gzankun.com/next.mp4",
+  ]);
+});

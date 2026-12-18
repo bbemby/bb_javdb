@@ -103,10 +103,17 @@ export function resolveUpstreamTarget(requestUrl, env = {}) {
   const upstreamOrigin = normalizeOrigin(env.UPSTREAM_ORIGIN);
 
   if (!incoming.pathname.startsWith(MEDIA_PROXY_PREFIX)) {
+    const upstreamUrl = new URL(`${incoming.pathname}${incoming.search}`, upstreamOrigin);
+    // A path starting with "//" would be parsed as a protocol-relative URL and
+    // take its host from the path (open proxy). Only the configured upstream
+    // origin is allowed.
+    if (upstreamUrl.origin !== upstreamOrigin) {
+      return { kind: "blocked", hostname: incoming.hostname, upstreamOrigin };
+    }
     return {
       kind: "application",
       upstreamOrigin,
-      url: new URL(`${incoming.pathname}${incoming.search}`, upstreamOrigin),
+      url: upstreamUrl,
     };
   }
 
@@ -260,6 +267,7 @@ function createForwardHeaders(request, upstreamOrigin) {
     "cf-ray",
     "cf-visitor",
     "host",
+    "x-forwarded-for",
     "x-forwarded-host",
     "x-forwarded-proto",
     "x-real-ip",
